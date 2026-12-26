@@ -1,0 +1,212 @@
+#!/usr/bin/python3
+"""See and free the memory that Docker Desktop's Linux VM holds on macOS.
+
+    docker-vm                       memory per Compose project, and the VM total
+    docker-vm stop PROJECT...       stop projects and keep them stopped
+    docker-vm stop --all [--except PROJECT...]
+    docker-vm reclaim               restart Docker so macOS gets free memory back
+    docker-vm limit GB              change the VM's memory limit (restarts Docker)
+
+Stopping keeps containers and volumes. A project with a one-off command still
+running, such as a test run, counts as busy and is left alone unless --force.
+"""
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+import time
+from collections import defaultdict
+from pathlib import Path
+
+VM_PROCESS = "com.apple.Virtualization.VirtualMachine"
+NO_PROJECT = "(no project)"
+UNITS = {"B": 1, "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3}
+RESTART_TIMEOUT = 120
+SETTINGS_FILE = (
+    Path.home() / "Library/Group Containers/group.com.docker/settings-store.json"
+)
+
+
+def run(*args: str) -> str:
+    result = subprocess.run(args, capture_output=True, text=True)
+    if result.returncode:
+        sys.exit(f"Error: {' '.join(args[:3])}: {result.stderr.strip()}")
+    return result.stdout
+
+
+def running_containers() -> list:
+    """Return the name, project, busy flag and restart policy of each container."""
+    ids = run("docker", "ps", "-q").split()
+    if not ids:
+        return []
+    containers = []
+    for container in json.loads(run("docker", "inspect", *ids)):
+        labels = container["Config"]["Labels"] or {}
+        containers.append(
+            {
+                "name": container["Name"].lstrip("/"),
+                "project": labels.get("com.docker.compose.project", NO_PROJECT),
+                "busy": labels.get("com.docker.compose.oneoff") == "True",
+                "restarts": container["HostConfig"]["RestartPolicy"]["Name"]
+                not in ("", "no"),
+            }
+        )
+    return containers
+
+
+def memory_by_container() -> dict:
+    """Return the bytes of memory that each running container uses."""
+    usage = {}
+    stats = run("docker", "stats", "--no-stream", "--format", "{{.Name}} {{.MemUsage}}")
+    for line in stats.splitlines():
+        name, used = line.split()[:2]
+        number, unit = re.fullmatch(r"([\d.]+)(\w+)", used).groups()
+        usage[name] = float(number) * UNITS[unit]
+    return usage
+
+
+def vm_memory() -> str:
+    """Describe how much memory the VM holds on the Mac right now."""
+    for line in run("ps", "-axo", "rss=,comm=").splitlines():
+        rss, _, command = line.strip().partition(" ")
+        if command.endswith(VM_PROCESS):
+            return f"{int(rss) / 1024**2:.1f} GB"
+    return "0 GB (not running)"
+
+
+def status(_args: argparse.Namespace) -> None:
+    limit = int(run("docker", "info", "--format", "{{.MemTotal}}")) / 1024**3
+    memory = memory_by_container()
+    projects = defaultdict(list)
+    for container in running_containers():
+        projects[container["project"]].append(container)
+
+    print(f"Docker VM: {vm_memory()} held on the Mac, limit {limit:.1f} GB\n")
+    if not projects:
+        print("No containers are running.")
+        return
+
+    def used(project: str) -> float:
+        return sum(memory.get(c["name"], 0) for c in projects[project])
+
+    width = max(len("PROJECT"), *map(len, projects))
+    print(f"  {'PROJECT':<{width}}  {'RUNNING':>7}  {'MEMORY':>8}  NOTES")
+    for project in sorted(projects, key=used, reverse=True):
+        containers = projects[project]
+        restarts = sum(c["restarts"] for c in containers)
+        notes = ["busy"] if any(c["busy"] for c in containers) else []
+        if restarts:
+            notes.append(f"auto-restart: {restarts}")
+        megabytes = f"{used(project) / 1024**2:.0f} MB"
+        print(
+            f"  {project:<{width}}  {len(containers):>7}  {megabytes:>8}  "
+            f"{', '.join(notes)}".rstrip()
+        )
+    print(f"\n  Containers in total: {sum(memory.values()) / 1024**3:.1f} GB")
+
+
+def stop(args: argparse.Namespace) -> None:
+    if bool(args.projects) == args.all:
+        sys.exit("Error: name the projects to stop, or use --all.")
+    containers = running_containers()
+    running = {c["project"] for c in containers} - {NO_PROJECT}
+    wanted = running - set(args.exclude) if args.all else set(args.projects)
+    for project in sorted(wanted):
+        members = [c for c in containers if c["project"] == project]
+        if not members:
+            print(f"  {project}: nothing running")
+        elif any(c["busy"] for c in members) and not args.force:
+            print(f"  {project}: SKIPPED, a one-off command is still running")
+        else:
+            names = [c["name"] for c in members]
+            # Docker revives a stopped container with restart policy "always"
+            # the next time it starts.
+            run("docker", "update", "--restart=no", *names)
+            run("docker", "stop", *names)
+            print(f"  {project}: stopped {len(names)} containers")
+
+
+def set_memory_limit(gigabytes: float) -> None:
+    settings = json.loads(SETTINGS_FILE.read_text())
+    settings["MemoryMiB"] = int(gigabytes * 1024)
+    SETTINGS_FILE.write_text(json.dumps(settings, indent=2))
+
+
+def restart_docker(force: bool, new_limit: float = None) -> None:
+    """Restart Docker Desktop and start the containers that were running.
+
+    The settings file is only changed while Docker is stopped, because Docker
+    may write its own copy when it quits.
+    """
+    containers = running_containers()
+    busy = sorted({c["project"] for c in containers if c["busy"]})
+    if busy and not force:
+        sys.exit(f"Error: a one-off command is still running in {', '.join(busy)}.")
+    names = [c["name"] for c in containers if not c["busy"]]
+    before = vm_memory()
+    if names:
+        run("docker", "stop", "--timeout", "30", *names)
+    run("docker", "desktop", "stop", "--timeout", str(RESTART_TIMEOUT))
+    try:
+        if new_limit:
+            set_memory_limit(new_limit)
+    finally:
+        run("docker", "desktop", "start", "--timeout", str(RESTART_TIMEOUT))
+    deadline = time.time() + RESTART_TIMEOUT
+    while subprocess.run(["docker", "info"], capture_output=True).returncode:
+        if time.time() > deadline:
+            sys.exit("Error: Docker did not come back. Open Docker Desktop to check.")
+        time.sleep(1)
+    if names:
+        run("docker", "start", *names)
+    print(f"Docker VM: {before} -> {vm_memory()}, {len(names)} containers running again")
+
+
+def reclaim(args: argparse.Namespace) -> None:
+    restart_docker(args.force)
+
+
+def limit(args: argparse.Namespace) -> None:
+    physical = int(run("sysctl", "-n", "hw.memsize")) / 1024**3
+    if not 2 <= args.gigabytes <= physical:
+        sys.exit(f"Error: choose a limit between 2 and {physical:.0f} GB.")
+    restart_docker(args.force, new_limit=args.gigabytes)
+    actual = int(run("docker", "info", "--format", "{{.MemTotal}}")) / 1024**3
+    print(f"Limit: {args.gigabytes:g} GB ({actual:.1f} GB usable by containers)")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    parser.set_defaults(command=status)
+    commands = parser.add_subparsers(metavar="COMMAND")
+
+    commands.add_parser("status", help="memory per project (default)")
+
+    stop_parser = commands.add_parser("stop", help="stop projects, keep their data")
+    stop_parser.add_argument("projects", nargs="*", metavar="PROJECT")
+    stop_parser.add_argument("--all", action="store_true")
+    stop_parser.add_argument(
+        "--except", dest="exclude", nargs="+", default=[], metavar="PROJECT"
+    )
+    stop_parser.add_argument("--force", action="store_true", help="stop busy ones too")
+    stop_parser.set_defaults(command=stop)
+
+    reclaim_parser = commands.add_parser("reclaim", help="restart Docker Desktop")
+    reclaim_parser.add_argument("--force", action="store_true", help="even when busy")
+    reclaim_parser.set_defaults(command=reclaim)
+
+    limit_parser = commands.add_parser("limit", help="change the VM's memory limit")
+    limit_parser.add_argument("gigabytes", type=float, metavar="GB")
+    limit_parser.add_argument("--force", action="store_true", help="even when busy")
+    limit_parser.set_defaults(command=limit)
+
+    args = parser.parse_args()
+    args.command(args)
+
+
+if __name__ == "__main__":
+    main()

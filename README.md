@@ -11,6 +11,8 @@ Personal configuration files for various tools and applications.
 - **hh** - Hstr (command history tool) configuration and installation scripts
 - **raycast** - Raycast app configuration
 - **macos/schedules** - `schedules` CLI for managing personal launchd scheduled jobs
+- **macos/docker-vm** - `docker-vm` CLI for seeing and freeing the memory of Docker Desktop's VM
+- **treehouse** - worktree pool config: links `.env` files, per-repository hooks, stops Docker stacks when a Claude session ends
 
 ## Usage
 
@@ -22,6 +24,8 @@ These dotfiles can be symlinked or copied to their respective locations in your 
 - `wezterm/wezterm.lua` → `~/.config/wezterm/wezterm.lua` (or run `wezterm/wezterm-attention/install.sh`)
 - `hh/` → `~/dotfiles/hh/` (then source the appropriate config file)
 - `macos/schedules/schedules` → `~/.local/bin/schedules` (or run `macos/schedules/install.sh`)
+- `macos/docker-vm/docker-vm` → `~/.local/bin/docker-vm` (or run `macos/docker-vm/install.sh`)
+- `treehouse/` → `~/.config/treehouse/` (run `treehouse/install.sh`)
 
 See individual directories for specific setup instructions.
 

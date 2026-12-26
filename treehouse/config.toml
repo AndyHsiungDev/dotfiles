@@ -1,0 +1,6 @@
+# Treehouse user config, linked to ~/.config/treehouse/config.toml by install.sh.
+# The hooks run in the root of the worktree.
+
+[hooks]
+post_create = ['''"$HOME/.config/treehouse/hooks/post-create.sh"''']
+pre_destroy = ['''"$HOME/.config/treehouse/hooks/pre-destroy.sh"''']
